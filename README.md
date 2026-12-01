@@ -1,4 +1,3 @@
-[README.md](https://github.com/user-attachments/files/30607855/README.md)
 # gyo Vision Pipeline
 
 一套**配置驱动的 AI 图片视觉算法流水线框架**。用 YAML 定义处理流程，内置传统 CV 与深度学习检测节点，支持批量处理、性能分析、HTTP 推理服务。
@@ -16,7 +15,8 @@
 ## 📦 安装
 
 ```bash
-# Python 3.10+
+# Python 3.10+；代码与配置位于 gyo/ 子目录，先进入该目录
+cd gyo
 pip install -r requirements.txt
 
 # 可选：启用深度学习检测 (yolo_detect)
