@@ -1,0 +1,8 @@
+# 调试分析：配合 --profile 输出逐阶段性能报告
+pipeline:
+  - load: {}
+  - resize: { max_side: 1280 }
+  - grayscale: {}
+  - contour_propose: { min_area: 500 }
+  - visualize: { out: outputs/vis.jpg }
+  - report: { out: outputs/report.jpg }

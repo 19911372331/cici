@@ -1,0 +1,10 @@
+# 检测 + 报告 + 掩码 + 裁切
+pipeline:
+  - load: {}
+  - resize: { max_side: 1280 }
+  - contour_propose: { min_area: 500 }
+  - yolo_detect: { model: yolov8n.pt, conf: 0.25 }
+  - visualize: { out: outputs/vis.jpg }
+  - report: { out: outputs/report.jpg }
+  - mask: { out: outputs/mask.png }
+  - crop_detections: { out_dir: outputs/crops }

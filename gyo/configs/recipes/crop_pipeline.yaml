@@ -1,0 +1,7 @@
+# YOLO 检测 + 自动裁切每个目标
+pipeline:
+  - load: {}
+  - resize: { max_side: 1280 }
+  - yolo_detect: { model: yolov8n.pt, conf: 0.25 }
+  - visualize: { out: outputs/vis.jpg }
+  - crop_detections: { out_dir: outputs/crops }

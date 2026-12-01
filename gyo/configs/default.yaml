@@ -1,0 +1,10 @@
+# 默认流水线配置（传统 CV 检测，不依赖 ultralytics）
+# 每个元素为 {stage名: 参数}，按顺序执行
+pipeline:
+  - load: {}
+  - resize: { max_side: 1280 }
+  - contour_propose: { min_area: 500 }
+  # 启用深度学习检测前先安装 ultralytics，并取消下一行注释：
+  # - yolo_detect: { model: yolov8n.pt, conf: 0.25 }
+  - visualize: { out: outputs/vis.jpg }
+  - report: { out: outputs/report.jpg }
