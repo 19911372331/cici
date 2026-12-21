@@ -17,17 +17,24 @@ import io
 import sys
 
 import argparse
+import hmac
 import json
+import os
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from uuid import uuid4
 
 import cv2
 import numpy as np
 import yaml
 
 import vision_stages  # noqa: F401  import 副作用：注册全部内置 stage
-from vision_core import VisionItem, available, from_config
-from vision_core.profiler import ProfiledPipeline
+from vision_core import VisionItem, available
+from vision_core.batch import run_batch
+from vision_core.pipeline import from_steps, parse_steps
+from vision_core.profiler import BatchProfile, ProfiledPipeline
+from vision_core.stage import validate_params
 
 if sys.stdout and hasattr(sys.stdout, 'encoding') and sys.stdout.encoding:
     enc = sys.stdout.encoding.lower()
@@ -38,6 +45,7 @@ if sys.stdout and hasattr(sys.stdout, 'encoding') and sys.stdout.encoding:
             sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
 _VISUALIZATION_KEY = "visualization"
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
 # ── 工具函数 ──
@@ -65,20 +73,15 @@ def _load_config(path: str) -> dict:
 
 
 def _build_pipe(cfg: dict, output: str | None = None) -> tuple:
-    """构建流水线，返回 (管道, stage_names)。
-    
-    如果安装了 rich，使用 rich 表格显示配置概览。
-    """
-    if output:
-        for step in cfg.get("pipeline", []):
-            if isinstance(step, dict) and "visualize" in step:
-                step["visualize"]["out"] = output
-                break
+    """构建流水线，单图模式可覆盖可视化路径。"""
     try:
-        pipe = from_config(cfg)
-        names = [list(s.keys())[0] for s in cfg.get("pipeline", [])]
-        return pipe, names
-    except (ValueError, KeyError, TypeError) as e:
+        steps = parse_steps(cfg)
+        names = [name for name, _ in steps]
+        if output and "visualize" in names:
+            index = names.index("visualize")
+            steps[index] = ("visualize", {**steps[index][1], "out": output})
+        return from_steps(steps), names
+    except (ValueError, KeyError, TypeError, ImportError) as e:
         print(f"! 流水线配置无效: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -146,6 +149,7 @@ def _describe_stages(cfg: dict | None = None) -> str:
         "report": "生成诊断报告图：统计分析 + 检测结果 + 运行信息",
         "crop_detections": "将每个检测目标裁切为独立图片",
         "mask": "从检测框生成二值掩码图像",
+        "yolo_labels": "导出 YOLO 预标注，默认保留已有标注",
     }
     
     for n in names:
@@ -166,217 +170,271 @@ def _describe_stages(cfg: dict | None = None) -> str:
     return "\n".join(lines)
 
 
-def _check_config(path: str) -> str:
-    """验证配置文件，返回检查报告。"""
-    cfg_path = Path(path)
-    if not cfg_path.exists():
-        return f"[FAIL] 文件不存在: {path}"
-    
+def _check_config(path: str) -> bool:
+    """校验流水线结构与节点签名，不实例化模型。"""
     try:
-        text = cfg_path.read_text(encoding="utf-8")
-    except Exception as e:
-        return f"[FAIL] 无法读取: {e}"
-    
-    try:
-        cfg = yaml.safe_load(text)
-    except yaml.YAMLError as e:
-        return f"[FAIL] YAML 格式错误: {e}"
-    
-    if not isinstance(cfg, dict):
-        return f"[FAIL] 配置必须是 mapping，收到 {type(cfg).__name__}"
-    
-    pipeline = cfg.get("pipeline")
-    if pipeline is None:
-        return "[FAIL] 缺少 'pipeline' 键"
-    if not isinstance(pipeline, list):
-        return f"[FAIL] 'pipeline' 必须是列表，收到 {type(pipeline).__name__}"
-    if not pipeline:
-        return "[FAIL] pipeline 列表为空"
-    
-    results = []
-    results.append(f"[OK] 文件: {path}")
-    results.append(f"[OK] YAML 语法: 正确")
-    results.append(f"[OK] Stage 数: {len(pipeline)}")
-    
-    for i, step in enumerate(pipeline):
-        if not isinstance(step, dict):
-            results.append(f"[FAIL] pipeline[{i}] 不是 mapping")
-            continue
-        if len(step) != 1:
-            results.append(f"[FAIL] pipeline[{i}] 包含 {len(step)} 个 stage（应为 1 个）")
-            continue
-        name = list(step.keys())[0]
-        if name not in available():
-            results.append(f"[WARN] pipeline[{i}] '{name}' 未注册")
+        cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        steps = parse_steps(cfg)
+    except (OSError, yaml.YAMLError, ValueError, TypeError) as exc:
+        print(f"[FAIL] {path}: {exc}", file=sys.stderr)
+        return False
+
+    print(f"[OK] 文件: {path}，Stage 数: {len(steps)}")
+    valid = True
+    for i, (name, params) in enumerate(steps):
+        try:
+            validate_params(name, params)
+        except (KeyError, TypeError, ValueError) as exc:
+            print(f"[FAIL] pipeline[{i}] {name}: {exc}", file=sys.stderr)
+            valid = False
         else:
-            results.append(f"[OK] pipeline[{i}] '{name}'")
-    
-    return "\n".join(results)
+            print(f"[OK] pipeline[{i}] {name}")
+    return valid
 
 
 def _result_text(result: VisionItem, elapsed_ms: float = 0) -> str:
     """生成格式化的检测结果文本。"""
-    lines = [f"检测目标数: {len(result.detections)}"]
-    if result.detections:
+    detections = result.visible_detections()
+    lines = [f"检测框数: {len(detections)}"]
+    if detections:
         labels = {}
-        for d in result.detections:
+        for d in detections:
             labels[d.label] = labels.get(d.label, 0) + 1
         lines.append(f"类别分布: {', '.join(f'{k}={v}' for k, v in sorted(labels.items()))}")
         lines.append("")
-        for d in result.detections:
+        for d in detections:
             box = tuple(round(v) for v in d.box)
-            lines.append(f"  [{d.label}] score={d.score:.2f}  box=({box[0]},{box[1]},{box[2]},{box[3]})")
+            score = "轮廓候选" if d.is_proposal else f"score={d.score:.2f}"
+            lines.append(f"  [{d.label}] {score}  box=({box[0]},{box[1]},{box[2]},{box[3]})")
     if elapsed_ms:
         lines.append(f"")
         lines.append(f"耗时: {elapsed_ms:.1f} ms")
     if _VISUALIZATION_KEY in result.artifacts:
         lines.append(f"可视化: {result.artifacts[_VISUALIZATION_KEY]}")
+    if result.artifacts.get("labels"):
+        lines.append(f"预标注: {result.artifacts['labels']}")
     return "\n".join(lines)
 
 
 # ── 核心处理函数 ──
 
 
-def process_one(pipe, item: VisionItem, profile: bool = False) -> VisionItem:
-    """处理单个 VisionItem。"""
-    if profile:
-        profiled = ProfiledPipeline(pipe)
-        result = profiled.run(item)
-        print(profiled.report_text())
-        profiled.report_html("outputs/profile.html")
-        print(f"(HTML 报告: outputs/profile.html)")
-        return result
-    return pipe.run(item)
-
-
-def process_image(pipe, image_path: str, output: str | None = None,
-                  profile: bool = False) -> VisionItem:
-    """从文件路径加载并处理单张图片。"""
-    item = VisionItem(meta={"source": image_path})
+def process_one(pipe, item: VisionItem, profile: bool = False, stage_names=()) -> VisionItem:
+    """单图和 demo 共用计时、分析与输出逻辑。"""
+    profiler = ProfiledPipeline(pipe, stage_names) if profile else None
     start = time.perf_counter()
-    result = process_one(pipe, item, profile=profile)
-    elapsed = (time.perf_counter() - start) * 1000
+    try:
+        result = (profiler or pipe).run(item)
+    finally:
+        elapsed = (time.perf_counter() - start) * 1000
+        if profiler:
+            print(profiler.report_text())
+            try:
+                path = profiler.report_html("outputs/profile.html")
+                print(f"(HTML 报告: {path})")
+            except OSError as exc:
+                # 保留原始推理异常，避免被报告写入错误覆盖。
+                if profiler.last_profile and profiler.last_profile.item_out is None:
+                    print(f"! 无法写入性能报告: {exc}", file=sys.stderr)
+                else:
+                    raise
     print(_result_text(result, elapsed))
     return result
 
 
-# ── 批处理模式 ──
+def process_image(pipe, image_path: str, output: str | None = None,
+                  profile: bool = False, stage_names=()) -> VisionItem:
+    """从文件路径加载并处理单张图片。"""
+    return process_one(pipe, VisionItem(meta={"source": image_path}), profile, stage_names)
 
 
-def batch_mode(pipe, src_dir: str, output_dir: str | None = None) -> None:
+_PARALLEL_STAGES = {"load", "resize", "grayscale", "contour_propose",
+                    "visualize", "report", "mask", "crop_detections", "yolo_labels"}
+
+
+def _batch_workers(stage_names, requested: int | None) -> int:
+    if not set(stage_names).issubset(_PARALLEL_STAGES):
+        if requested and requested > 1:
+            print("! YOLO 或自定义节点使用单线程，以避免共享状态冲突", file=sys.stderr)
+        return 1
+    return requested if requested is not None else min(4, os.cpu_count() or 1)
+
+
+def batch_mode(pipe, src_dir: str, output_dir: str | None = None, *,
+               workers: int = 1, profile: bool = False, stage_names=()) -> bool:
     """批量处理目录下的所有图片。"""
     src = Path(src_dir)
     if not src.is_dir():
         print(f"! 目录不存在: {src_dir}", file=sys.stderr)
-        sys.exit(1)
+        return False
 
-    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-    images = sorted(p for p in src.iterdir() if p.suffix.lower() in exts and p.is_file())
+    images = sorted(p for p in src.iterdir() if p.suffix.lower() in _IMAGE_EXTS and p.is_file())
     if not images:
         print(f"! 目录中无图片文件: {src_dir}", file=sys.stderr)
-        return
+        return False
 
     total = len(images)
     success = 0
     total_time = 0.0
     out_dir = Path(output_dir) if output_dir else src / "output"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir.resolve() == src.resolve():
+        print("! 输出目录不能与输入目录相同，以免覆盖原图", file=sys.stderr)
+        return False
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"! 无法创建输出目录: {exc}", file=sys.stderr)
+        return False
 
-    print(f"批量处理 {total} 张图片 → {out_dir}")
+    workers = min(workers, total)
+    print(f"批量处理 {total} 张图片 → {out_dir}（{workers} 个工作线程）")
     print("-" * 50)
+    summary = BatchProfile() if profile else None
+    start = time.perf_counter()
+    results = run_batch(pipe, images, out_dir, workers, profile, stage_names)
+    for idx, result in enumerate(results, 1):
+        if summary:
+            summary.add(result.source, result.timings, result.error)
+        prefix = f"  [{idx:>4}/{total}] {result.source.name:<30}"
+        if result.error is not None:
+            print(f"{prefix} ! 失败: {result.error}")
+            continue
+        total_time += result.elapsed_ms
+        success += 1
+        print(f"{prefix} {result.count} 目标  {result.elapsed_ms:>7.1f} ms")
 
-    for idx, img_path in enumerate(images, 1):
-        start = time.perf_counter()
-        try:
-            item = VisionItem(meta={"source": str(img_path)})
-            result = pipe.run(item)
-            elapsed = (time.perf_counter() - start) * 1000
-            total_time += elapsed
-            success += 1
-
-            # 保存可视化结果
-            if _VISUALIZATION_KEY in result.artifacts:
-                vis_path = out_dir / f"{img_path.stem}_vis.jpg"
-                import shutil
-                shutil.copy2(result.artifacts[_VISUALIZATION_KEY], vis_path)
-
-            det_count = len(result.detections)
-            print(f"  [{idx:>4}/{total}] {img_path.name:<30} {det_count} 目标  {elapsed:>7.1f} ms")
-
-        except Exception as e:
-            print(f"  [{idx:>4}/{total}] {img_path.name:<30} ! 失败: {e}")
-
+    seconds = time.perf_counter() - start
     avg_time = total_time / success if success else 0
+    rate = success / seconds if seconds else 0
     print("-" * 50)
-    print(f"完成: {success}/{total}  平均耗时: {avg_time:.1f} ms")
+    print(f"完成: {success}/{total}  平均耗时: {avg_time:.1f} ms  "
+          f"总用时: {seconds:.2f} s  吞吐量: {rate:.2f} 张/秒")
+    if summary:
+        path = out_dir / "profile.html"
+        try:
+            summary.report_html(path, seconds, workers)
+        except OSError as exc:
+            print(f"! 无法写入性能报告: {exc}", file=sys.stderr)
+            return False
+        print(f"(HTML 报告: {path})")
+    return success == total
 
 
 # ── HTTP 服务模式 ──
 
 
-def serve_mode(cfg: dict, host: str = "0.0.0.0", port: int = 8080) -> None:
-    """启动轻量级 HTTP 推理服务（零额外依赖）。"""
-    from http.server import HTTPServer, BaseHTTPRequestHandler
-    from urllib.parse import urlparse
+def _inference_response(result: VisionItem, elapsed_ms: float) -> dict:
+    h, w = result.require_image().shape[:2]
+    orig_w, orig_h = result.meta.get("original_size", (w, h))
+    sx, sy = w / orig_w, h / orig_h
+    detections = [
+        {"label": d.label, "score": round(d.score, 4), "is_proposal": d.is_proposal,
+         "box": [round(v / factor, 1) for v, factor in zip(d.box, (sx, sy, sx, sy))]}
+        for d in result.visible_detections()
+    ]
+    return {
+        "detections": detections,
+        "count": len(detections),
+        "original_size": [orig_w, orig_h],
+        "scale": [sx, sy],
+        "elapsed_ms": round(elapsed_ms, 2),
+        "artifacts": result.artifacts,
+    }
 
-    pipe, names = _build_pipe(cfg)
+
+def _resolve_image(root: Path, name: str) -> Path:
+    relative = Path(name)
+    if relative.anchor or ":" in name or ".." in relative.parts or "\x00" in name:
+        raise ValueError("请使用图片根目录内的相对路径")
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root) or path.suffix.lower() not in _IMAGE_EXTS:
+        raise ValueError("图片路径或格式不允许")
+    if not path.is_file():
+        raise ValueError("图片不存在")
+    return path
+
+
+def _create_server(cfg: dict, host: str, port: int, image_root: str) -> HTTPServer:
+    root = Path(image_root).resolve()
+    if not root.is_dir():
+        raise ValueError(f"图片根目录不存在: {root}")
+    token = os.environ.get("GYO_API_TOKEN", "").strip()
+    if not token and host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("监听非本机地址时必须设置 GYO_API_TOKEN")
+    pipe, _ = _build_pipe(cfg)
 
     class VisionHandler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            sys.stderr.write(f"[serve] {args[0]} {args[1]} {args[2]}\n")
+        timeout = 10
 
         def do_GET(self):
-            parsed = urlparse(self.path)
-            if parsed.path == "/":
+            path = self.path.partition("?")[0]
+            if path == "/":
                 self._html_index()
-            elif parsed.path == "/health":
+            elif path == "/health":
                 self._json({"status": "ok", "stages": len(pipe.stages)})
             else:
-                self.send_response(404)
-                self.end_headers()
-                self.wfile.write(b"404 Not Found")
+                self._json({"error": "接口不存在"}, 404)
 
         def do_POST(self):
             if self.path != "/infer":
-                self.send_response(404)
-                self.end_headers()
+                self._json({"error": "接口不存在"}, 404)
                 return
-
-            content_len = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(content_len)
-            data = json.loads(body)
-            img_path = data.get("image", "")
-
-            if not img_path or not Path(img_path).exists():
-                self._json({"error": f"图片不存在: {img_path}"}, status=400)
+            authorization = self.headers.get("Authorization", "")
+            if token and not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+                self._json({"error": "需要有效的 Bearer 令牌"}, 401)
+                return
+            if self.headers.get_content_type() != "application/json":
+                self._json({"error": "请求必须使用 application/json"}, 415)
+                return
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or "Transfer-Encoding" in self.headers:
+                self._json({"error": "需要唯一的 Content-Length"}, 400)
+                return
+            try:
+                length = int(lengths[0])
+                if length <= 0:
+                    raise ValueError
+                if length > 65536:
+                    self._json({"error": "请求体超过 64 KiB"}, 413)
+                    return
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError
+                data = json.loads(body.decode("utf-8"))
+                if not isinstance(data, dict) or not isinstance(data.get("image"), str):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                self._json({"error": "请提供包含 image 字符串的有效 JSON"}, 400)
+                return
+            try:
+                img_path = _resolve_image(root, data["image"])
+            except (OSError, RuntimeError, ValueError):
+                self._json({"error": "图片不存在或路径不允许"}, 400)
                 return
 
             start = time.perf_counter()
             try:
-                item = VisionItem(meta={"source": img_path})
+                request_id = uuid4().hex
+                item = VisionItem(meta={"source": str(img_path), "request_id": request_id})
                 result = pipe.run(item)
-                elapsed = (time.perf_counter() - start) * 1000
-
-                dets = [
-                    {"label": d.label, "score": round(d.score, 4),
-                     "box": [round(v, 1) for v in d.box]}
-                    for d in result.detections
-                ]
-                self._json({
-                    "detections": dets,
-                    "count": len(dets),
-                    "elapsed_ms": round(elapsed, 2),
-                    "artifacts": result.artifacts,
-                })
-            except Exception as e:
-                self._json({"error": str(e)}, status=500)
+                response = _inference_response(result, (time.perf_counter() - start) * 1000)
+                response["request_id"] = request_id
+            except FileNotFoundError:
+                self._json({"error": "无法读取图片"}, 400)
+                return
+            except Exception as exc:
+                self.log_error("推理失败: %s", exc)
+                self._json({"error": "推理失败，请检查服务端日志"}, 500)
+                return
+            self._json(response)
 
         def _json(self, data: dict, status: int = 200):
+            payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+            self.wfile.write(payload)
 
         def _html_index(self):
             html = """<!DOCTYPE html>
@@ -388,7 +446,8 @@ def serve_mode(cfg: dict, host: str = "0.0.0.0", port: int = 8080) -> None:
   code { background: #eee; padding: 2px 6px; border-radius: 3px; }
 </style></head><body>
 <h1>🔍 Vision Pipeline Server</h1>
-<p>POST <code>/infer</code> 进行推理</p>
+<p>POST <code>/infer</code> 进行推理。使用图片根目录内的相对路径。
+启用认证时，请添加 <code>Authorization: Bearer &lt;令牌&gt;</code>。</p>
 <pre>curl -X POST http://localhost:PORT/infer \\
   -H "Content-Type: application/json" \\
   -d '{"image": "path/to/img.jpg"}'</pre>
@@ -397,9 +456,17 @@ def serve_mode(cfg: dict, host: str = "0.0.0.0", port: int = 8080) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(html.encode("utf-8"))
+            self.wfile.write(html.replace("PORT", str(self.server.server_port)).encode("utf-8"))
 
-    server = HTTPServer((host, port), VisionHandler)
+    return HTTPServer((host, port), VisionHandler)
+
+
+def serve_mode(cfg: dict, host: str = "127.0.0.1", port: int = 8080,
+               image_root: str = ".") -> None:
+    try:
+        server = _create_server(cfg, host, port, image_root)
+    except (ValueError, OSError) as exc:
+        sys.exit(f"! 服务启动失败: {exc}")
     print(f"[serve] 推理服务启动: http://{host}:{port}")
     print(f"   POST /infer  -- 图片推理")
     print(f"   GET  /health -- 健康检查")
@@ -408,6 +475,7 @@ def serve_mode(cfg: dict, host: str = "0.0.0.0", port: int = 8080) -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n服务停止")
+    finally:
         server.server_close()
 
 
@@ -420,19 +488,23 @@ def main() -> None:
                     help="流水线配置文件 (YAML)")
     ap.add_argument("--image", help="输入图片路径")
     ap.add_argument("--batch", help="批量处理目录下的所有图片")
+    ap.add_argument("--workers", type=int, help="批处理线程数，传统 CV 默认最多 4 个，1 为串行")
     ap.add_argument("--demo", action="store_true", help="使用合成图做冒烟验证")
-    ap.add_argument("--output", help="覆盖配置中的 visualize 输出路径")
+    ap.add_argument("--output", help="单图可视化文件路径，批处理时为输出目录")
     ap.add_argument("--profile", action="store_true",
                     help="启用逐阶段性能分析（生成 HTML 报告）")
     ap.add_argument("--serve", action="store_true", help="启动 HTTP 推理服务")
     ap.add_argument("--port", type=int, default=8080, help="HTTP 服务端口")
-    ap.add_argument("--host", default="0.0.0.0", help="HTTP 服务地址")
+    ap.add_argument("--host", default="127.0.0.1", help="HTTP 服务地址")
+    ap.add_argument("--image-root", default=".", help="HTTP 推理允许读取的图片根目录")
     ap.add_argument("--list-stages", action="store_true", help="列出已注册的算法节点")
     ap.add_argument("--version", action="store_true", help="显示版本信息")
     ap.add_argument("--diagram", action="store_true", help="显示流水线流程图")
     ap.add_argument("--describe", nargs="?", const="all", help="显示 stage 详细信息")
-    ap.add_argument("--check", nargs="?", const="configs/default.yaml", help="验证配置文件")
+    ap.add_argument("--check", nargs="?", const="", help="验证配置文件，省略路径时使用 --config")
     args = ap.parse_args()
+    if args.workers is not None and (args.workers < 1 or not args.batch):
+        ap.error("--workers 必须是正整数并与 --batch 一起使用")
 
     # ── 信息模式（不加载配置） ──
     if args.version:
@@ -453,8 +525,9 @@ def main() -> None:
         print(_describe_stages(cfg))
         return
 
-    if args.check:
-        print(_check_config(args.check))
+    if args.check is not None:
+        if not _check_config(args.check or args.config):
+            sys.exit(1)
         return
 
     # ── --list-stages ──
@@ -470,37 +543,28 @@ def main() -> None:
 
     # ── HTTP 服务模式 ──
     if args.serve:
-        serve_mode(cfg, host=args.host, port=args.port)
+        serve_mode(cfg, host=args.host, port=args.port, image_root=args.image_root)
         return
 
     # ── 构建流水线 ──
-    pipe, stage_names = _build_pipe(cfg, output=args.output)
+    pipe, stage_names = _build_pipe(cfg, output=None if args.batch else args.output)
 
     # ── 批处理模式 ──
     if args.batch:
-        batch_mode(pipe, args.batch, args.output)
+        workers = _batch_workers(stage_names, args.workers)
+        if not batch_mode(pipe, args.batch, args.output, workers=workers,
+                          profile=args.profile, stage_names=stage_names):
+            sys.exit(1)
         return
 
     # ── 单图模式 ──
     if args.image:
-        process_image(pipe, args.image, output=args.output, profile=args.profile)
+        process_image(pipe, args.image, profile=args.profile, stage_names=stage_names)
         return
 
     # ── Demo 模式（默认） ──
-    start = time.perf_counter()
     item = VisionItem(image=demo_image(), meta={"source": "demo"})
-
-    if args.profile:
-        profiled = ProfiledPipeline(pipe, stage_names=stage_names)
-        result = profiled.run(item)
-        print(profiled.report_text())
-        profiled.report_html("outputs/profile.html")
-        print(f"\n(HTML 分析报告: outputs/profile.html)")
-    else:
-        result = pipe.run(item)
-
-    elapsed = (time.perf_counter() - start) * 1000
-    print(_result_text(result, elapsed))
+    process_one(pipe, item, args.profile, stage_names)
 
 
 if __name__ == "__main__":

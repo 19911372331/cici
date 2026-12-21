@@ -7,6 +7,7 @@ Stage 本质是纯函数 VisionItem -> VisionItem；
 from __future__ import annotations
 
 import threading
+from inspect import signature
 from typing import Callable
 
 from .types import VisionItem
@@ -15,23 +16,39 @@ Stage = Callable[[VisionItem], VisionItem]
 StageFactory = Callable[..., Stage]
 
 _REGISTRY: dict[str, StageFactory] = {}
+_CHECK_FACTORIES: set[str] = set()
 _LOCK = threading.Lock()
 
 
-def register(name: str) -> Callable[[StageFactory], StageFactory]:
+def register(name: str, *, check_factory: bool = False) -> Callable[[StageFactory], StageFactory]:
+    """仅无副作用且不加载模型的工厂可选择在 --check 时执行。"""
     def deco(factory: StageFactory) -> StageFactory:
         with _LOCK:
             if name in _REGISTRY:
                 raise KeyError(f"stage '{name}' 已被注册")
             _REGISTRY[name] = factory
+            if check_factory:
+                _CHECK_FACTORIES.add(name)
         return factory
     return deco
 
 
-def build(name: str, **params) -> Stage:
+def stage_factory(name: str) -> StageFactory:
     if name not in _REGISTRY:
         raise KeyError(f"未注册的 stage: {name!r}，可用: {sorted(_REGISTRY)}")
-    return _REGISTRY[name](**params)
+    return _REGISTRY[name]
+
+
+def validate_params(name: str, params: dict) -> None:
+    factory = stage_factory(name)
+    if name in _CHECK_FACTORIES:
+        factory(**params)
+    else:
+        signature(factory).bind(**params)
+
+
+def build(name: str, **params) -> Stage:
+    return stage_factory(name)(**params)
 
 
 def available() -> list[str]:

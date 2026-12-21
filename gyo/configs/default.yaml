@@ -3,7 +3,7 @@
 pipeline:
   - load: {}
   - resize: { max_side: 1280 }
-  - contour_propose: { min_area: 500 }
+  - contour_propose: { min_area: 500, polarity: auto }
   # 启用深度学习检测前先安装 ultralytics，并取消下一行注释：
   # - yolo_detect: { model: yolov8n.pt, conf: 0.25 }
   - visualize: { out: outputs/vis.jpg }

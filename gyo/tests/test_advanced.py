@@ -53,8 +53,8 @@ class TestReport:
         with pytest.raises(ValueError, match="无图像"):
             stg(VisionItem())
 
-    def test_report_preserves_data(self):
-        stg = build("report", out="outputs/report_preserve.jpg")
+    def test_report_preserves_data(self, tmp_path):
+        stg = build("report", out=tmp_path / "report_preserve.jpg")
         meta = {"batch": "test-01"}
         dets = (Detection(box=(0, 0, 10, 10), label="obj", score=1.0),)
         item = VisionItem(image=_img_with_shapes(), meta=meta, detections=dets)

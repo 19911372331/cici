@@ -1,0 +1,7 @@
+# 传统轮廓预标注。供人工复核，不需要加载 YOLO 权重。
+pipeline:
+  - load: {}
+  - resize: { max_side: 1280 }
+  - contour_propose: { min_area: 500, polarity: auto }
+  - yolo_labels: { class_ids: { object: 0 } }
+  - visualize: { out: outputs/vis.jpg }

@@ -16,8 +16,9 @@ class Pipeline:
         return reduce(lambda it, stage: stage(it), self.stages, item)
 
 
-def from_config(cfg: dict) -> Pipeline:
-    """cfg 形如: {"pipeline": [{"load": {}}, {"yolo_detect": {"conf": 0.3}}]}"""
+def parse_steps(cfg: dict) -> list[tuple[str, dict]]:
+    if not isinstance(cfg, dict):
+        raise TypeError("配置必须是映射")
     steps = cfg.get("pipeline")
     if steps is None:
         raise ValueError(
@@ -45,5 +46,16 @@ def from_config(cfg: dict) -> Pipeline:
                 "正确格式: - stage_name: {param: value}"
             )
         (name, params), = step.items()
-        stages.append(build(name, **(params or {})))
-    return Pipeline(tuple(stages))
+        if not isinstance(name, str) or (params is not None and not isinstance(params, dict)):
+            raise TypeError(f"pipeline[{i}] 节点名必须是字符串，参数必须是映射")
+        stages.append((name, params or {}))
+    return stages
+
+
+def from_steps(steps: list[tuple[str, dict]]) -> Pipeline:
+    return Pipeline(tuple(build(name, **params) for name, params in steps))
+
+
+def from_config(cfg: dict) -> Pipeline:
+    """cfg 形如: {"pipeline": [{"load": {}}, {"yolo_detect": {"conf": 0.3}}]}"""
+    return from_steps(parse_steps(cfg))

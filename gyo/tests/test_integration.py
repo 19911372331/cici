@@ -13,14 +13,14 @@ from vision_core.types import VisionItem
 
 
 class TestEndToEnd:
-    def test_demo_pipeline(self):
+    def test_demo_pipeline(self, tmp_path):
         """demo 模式完整流水线。"""
         cfg = {
             "pipeline": [
                 {"load": {}},
                 {"resize": {"max_side": 320}},
                 {"contour_propose": {"min_area": 100}},
-                {"visualize": {"out": "outputs/test_e2e.jpg"}},
+                {"visualize": {"out": tmp_path / "test_e2e.jpg"}},
             ]
         }
         pipe = from_config(cfg)
