@@ -223,7 +223,11 @@ class BatchProfile:
         if error is not None:
             self.failed += 1
             if len(self.errors) < 20:
-                self.errors.append(f"{source.name} · {error}")
+                self.errors.append(f"{source} · {error}")
+        self.add_timings(timings)
+
+    def add_timings(self, timings: Sequence[StageTiming]):
+        """重试的节点调用另计，图片总数只统计最终结果。"""
         for i, timing in enumerate(timings):
             if i == len(self.stages):
                 self.stages.append(_StageTotals(timing.name))

@@ -10,7 +10,7 @@
 """
 from __future__ import annotations
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __pipeline_name__ = "gyo Vision Pipeline"
 
 import io
@@ -31,10 +31,11 @@ import yaml
 
 import vision_stages  # noqa: F401  import 副作用：注册全部内置 stage
 from vision_core import VisionItem, available
-from vision_core.batch import run_batch
+from vision_core.batch import batch_manifest, image_files, run_batch, write_record
 from vision_core.pipeline import from_steps, parse_steps
 from vision_core.profiler import BatchProfile, ProfiledPipeline
 from vision_core.stage import validate_params
+from vision_core.upload import MAX_BYTES, decode_upload
 
 if sys.stdout and hasattr(sys.stdout, 'encoding') and sys.stdout.encoding:
     enc = sys.stdout.encoding.lower()
@@ -67,7 +68,7 @@ def _load_config(path: str) -> dict:
     except FileNotFoundError:
         print(f"! 配置文件不存在: {path}", file=sys.stderr)
         sys.exit(1)
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, OSError, UnicodeError) as e:
         print(f"! 配置文件格式有误: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -88,44 +89,11 @@ def _build_pipe(cfg: dict, output: str | None = None) -> tuple:
 
 def _pipeline_diagram(cfg: dict) -> str:
     """生成流水线 ASCII 流程图。"""
-    steps = cfg.get("pipeline", [])
-    if not steps:
-        return "(空流水线)"
-    
     names = []
-    for s in steps:
-        if isinstance(s, dict):
-            name = list(s.keys())[0]
-            params = s[name]
-            if params:
-                param_str = ", ".join(f"{k}={v}" for k, v in params.items())
-                names.append(f"{name}({param_str})")
-            else:
-                names.append(name)
-    
-    width = max(len(n) for n in names) + 4
-    lines = []
-    lines.append("  " + "=" * (width + 4))
-    lines.append("  | Pipeline Flow Diagram")
-    lines.append("  " + "=" * (width + 4))
-    
-    for i, n in enumerate(names):
-        if i == 0:
-            lines.append(f"  | {n:<{width}}|  (input)")
-        else:
-            lines.append(f"  | {n:<{width}}|")
-        lines.append(f"  |{'─' * (width)}+--->")
-    
-    lines.append(f"  |{' ' * (width)}|  (output)")
-    lines.append("  " + "=" * (width + 4))
-    
-    left_gutter = " " * 4
-    result = []
-    for i, n in enumerate(names):
-        arrow = "┌─" if i == 0 else "├─"
-        result.append(f"{left_gutter}{arrow} {n}")
-    result.append(f"{left_gutter}└─ [output]")
-    
+    for name, params in parse_steps(cfg):
+        arguments = ", ".join(f"{k}={v}" for k, v in params.items())
+        names.append(f"{name}({arguments})" if arguments else name)
+
     return "\n".join([
         "┌─ Pipeline Flow ─────────────────────┐",
     ] + [f"│  {i+1}. {n}" for i, n in enumerate(names)] + [
@@ -261,14 +229,20 @@ def _batch_workers(stage_names, requested: int | None) -> int:
 
 
 def batch_mode(pipe, src_dir: str, output_dir: str | None = None, *,
-               workers: int = 1, profile: bool = False, stage_names=()) -> bool:
+               workers: int = 1, profile: bool = False, stage_names=(),
+               recursive: bool = False, retries: int = 0, manifest: bool = False) -> bool:
     """批量处理目录下的所有图片。"""
     src = Path(src_dir)
     if not src.is_dir():
         print(f"! 目录不存在: {src_dir}", file=sys.stderr)
         return False
 
-    images = sorted(p for p in src.iterdir() if p.suffix.lower() in _IMAGE_EXTS and p.is_file())
+    out_dir = Path(output_dir) if output_dir else src / "output"
+    try:
+        images = image_files(src, out_dir, _IMAGE_EXTS, recursive)
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"! 无法扫描目录: {exc}", file=sys.stderr)
+        return False
     if not images:
         print(f"! 目录中无图片文件: {src_dir}", file=sys.stderr)
         return False
@@ -276,10 +250,6 @@ def batch_mode(pipe, src_dir: str, output_dir: str | None = None, *,
     total = len(images)
     success = 0
     total_time = 0.0
-    out_dir = Path(output_dir) if output_dir else src / "output"
-    if out_dir.resolve() == src.resolve():
-        print("! 输出目录不能与输入目录相同，以免覆盖原图", file=sys.stderr)
-        return False
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -291,17 +261,33 @@ def batch_mode(pipe, src_dir: str, output_dir: str | None = None, *,
     print("-" * 50)
     summary = BatchProfile() if profile else None
     start = time.perf_counter()
-    results = run_batch(pipe, images, out_dir, workers, profile, stage_names)
-    for idx, result in enumerate(results, 1):
-        if summary:
-            summary.add(result.source, result.timings, result.error)
-        prefix = f"  [{idx:>4}/{total}] {result.source.name:<30}"
-        if result.error is not None:
-            print(f"{prefix} ! 失败: {result.error}")
-            continue
-        total_time += result.elapsed_ms
-        success += 1
-        print(f"{prefix} {result.count} 目标  {result.elapsed_ms:>7.1f} ms")
+    results = run_batch(pipe, images, out_dir, workers, profile, stage_names,
+                        root=src, retries=retries)
+    destination = out_dir / "manifest.jsonl" if manifest else None
+    try:
+        with batch_manifest(destination) as stream:
+            for idx, result in enumerate(results, 1):
+                relative = result.source.relative_to(src)
+                if stream:
+                    write_record(stream, relative, result)
+                if summary:
+                    for timings in result.previous_timings:
+                        summary.add_timings(timings)
+                    summary.add(relative, result.timings, result.error)
+                prefix = f"  [{idx:>4}/{total}] {str(relative):<30}"
+                if result.attempts > 1:
+                    prefix += f"（尝试 {result.attempts} 次）"
+                if result.error is not None:
+                    print(f"{prefix} ! 失败: {result.error}")
+                    continue
+                total_time += result.elapsed_ms
+                success += 1
+                print(f"{prefix} {result.count} 目标  {result.elapsed_ms:>7.1f} ms")
+    except OSError as exc:
+        print(f"! 无法写入结果清单: {exc}", file=sys.stderr)
+        return False
+    if destination:
+        print(f"结果清单: {destination}")
 
     seconds = time.perf_counter() - start
     avg_time = total_time / success if success else 0
@@ -362,6 +348,7 @@ def _create_server(cfg: dict, host: str, port: int, image_root: str) -> HTTPServ
     if not token and host not in {"127.0.0.1", "localhost"}:
         raise ValueError("监听非本机地址时必须设置 GYO_API_TOKEN")
     pipe, _ = _build_pipe(cfg)
+    index = Path(__file__).with_name("web").joinpath("index.html").read_bytes()
 
     class VisionHandler(BaseHTTPRequestHandler):
         timeout = 10
@@ -376,30 +363,40 @@ def _create_server(cfg: dict, host: str, port: int, image_root: str) -> HTTPServ
                 self._json({"error": "接口不存在"}, 404)
 
         def do_POST(self):
-            if self.path != "/infer":
+            if self.path not in ("/infer", "/upload"):
                 self._json({"error": "接口不存在"}, 404)
                 return
             authorization = self.headers.get("Authorization", "")
             if token and not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
                 self._json({"error": "需要有效的 Bearer 令牌"}, 401)
                 return
-            if self.headers.get_content_type() != "application/json":
-                self._json({"error": "请求必须使用 application/json"}, 415)
+            upload = self.path == "/upload"
+            expected = "application/octet-stream" if upload else "application/json"
+            if self.headers.get_content_type() != expected:
+                self._json({"error": f"请求必须使用 {expected}"}, 415)
                 return
             lengths = self.headers.get_all("Content-Length", [])
-            if len(lengths) != 1 or "Transfer-Encoding" in self.headers:
-                self._json({"error": "需要唯一的 Content-Length"}, 400)
+            if (len(lengths) != 1 or "Transfer-Encoding" in self.headers
+                    or not lengths[0].isascii() or not lengths[0].isdecimal() or len(lengths[0]) > 12):
+                self._json({"error": "需要唯一的有效 Content-Length"}, 400)
+                return
+            length = int(lengths[0])
+            if length > (MAX_BYTES if upload else 65536):
+                self._json({"error": "图片超过 10 MiB" if upload else "请求体超过 64 KiB"}, 413)
+                return
+            body = self.rfile.read(length)
+            if not body or len(body) != length:
+                self._json({"error": "请求体为空或不完整"}, 400)
+                return
+            if upload:
+                try:
+                    item = decode_upload(body)
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, 400)
+                    return
+                self._infer(item)
                 return
             try:
-                length = int(lengths[0])
-                if length <= 0:
-                    raise ValueError
-                if length > 65536:
-                    self._json({"error": "请求体超过 64 KiB"}, 413)
-                    return
-                body = self.rfile.read(length)
-                if len(body) != length:
-                    raise ValueError
                 data = json.loads(body.decode("utf-8"))
                 if not isinstance(data, dict) or not isinstance(data.get("image"), str):
                     raise ValueError
@@ -412,10 +409,13 @@ def _create_server(cfg: dict, host: str, port: int, image_root: str) -> HTTPServ
                 self._json({"error": "图片不存在或路径不允许"}, 400)
                 return
 
+            self._infer(VisionItem(meta={"source": str(img_path)}))
+
+        def _infer(self, item: VisionItem):
             start = time.perf_counter()
             try:
                 request_id = uuid4().hex
-                item = VisionItem(meta={"source": str(img_path), "request_id": request_id})
+                item = item.with_(meta={**item.meta, "request_id": request_id})
                 result = pipe.run(item)
                 response = _inference_response(result, (time.perf_counter() - start) * 1000)
                 response["request_id"] = request_id
@@ -437,26 +437,13 @@ def _create_server(cfg: dict, host: str, port: int, image_root: str) -> HTTPServ
             self.wfile.write(payload)
 
         def _html_index(self):
-            html = """<!DOCTYPE html>
-<html lang="zh-CN">
-<head><meta charset="utf-8"><title>Vision Pipeline Server</title>
-<style>
-  body { font-family: -apple-system, sans-serif; max-width: 800px; margin: 40px auto; }
-  pre { background: #f5f5f5; padding: 12px; border-radius: 6px; }
-  code { background: #eee; padding: 2px 6px; border-radius: 3px; }
-</style></head><body>
-<h1>🔍 Vision Pipeline Server</h1>
-<p>POST <code>/infer</code> 进行推理。使用图片根目录内的相对路径。
-启用认证时，请添加 <code>Authorization: Bearer &lt;令牌&gt;</code>。</p>
-<pre>curl -X POST http://localhost:PORT/infer \\
-  -H "Content-Type: application/json" \\
-  -d '{"image": "path/to/img.jpg"}'</pre>
-<p>GET <code>/health</code> 健康检查</p>
-</body></html>"""
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(index)))
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(html.replace("PORT", str(self.server.server_port)).encode("utf-8"))
+            self.wfile.write(index)
 
     return HTTPServer((host, port), VisionHandler)
 
@@ -470,7 +457,8 @@ def serve_mode(cfg: dict, host: str = "127.0.0.1", port: int = 8080,
     print(f"[serve] 推理服务启动: http://{host}:{port}")
     print(f"   POST /infer  -- 图片推理")
     print(f"   GET  /health -- 健康检查")
-    print(f"   GET  /       -- 帮助页")
+    print("   POST /upload -- 图片上传推理")
+    print("   GET  /       -- 检测工作台")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -488,6 +476,9 @@ def main() -> None:
                     help="流水线配置文件 (YAML)")
     ap.add_argument("--image", help="输入图片路径")
     ap.add_argument("--batch", help="批量处理目录下的所有图片")
+    ap.add_argument("--recursive", action="store_true", help="递归扫描子目录并保留相对路径")
+    ap.add_argument("--retries", type=int, choices=range(6), help="每张失败图片额外重试次数（默认 0）")
+    ap.add_argument("--manifest", action="store_true", help="在批处理输出目录生成 manifest.jsonl")
     ap.add_argument("--workers", type=int, help="批处理线程数，传统 CV 默认最多 4 个，1 为串行")
     ap.add_argument("--demo", action="store_true", help="使用合成图做冒烟验证")
     ap.add_argument("--output", help="单图可视化文件路径，批处理时为输出目录")
@@ -503,6 +494,8 @@ def main() -> None:
     ap.add_argument("--describe", nargs="?", const="all", help="显示 stage 详细信息")
     ap.add_argument("--check", nargs="?", const="", help="验证配置文件，省略路径时使用 --config")
     args = ap.parse_args()
+    if not args.batch and (args.recursive or args.manifest or args.retries is not None):
+        ap.error("--recursive、--manifest 和 --retries 仅适用于 --batch")
     if args.workers is not None and (args.workers < 1 or not args.batch):
         ap.error("--workers 必须是正整数并与 --batch 一起使用")
 
@@ -517,7 +510,10 @@ def main() -> None:
 
     if args.diagram:
         cfg = _load_config(args.config)
-        print(_pipeline_diagram(cfg))
+        try:
+            print(_pipeline_diagram(cfg))
+        except (ValueError, TypeError) as exc:
+            sys.exit(f"! 流水线配置无效: {exc}")
         return
 
     if args.describe:
@@ -553,18 +549,25 @@ def main() -> None:
     if args.batch:
         workers = _batch_workers(stage_names, args.workers)
         if not batch_mode(pipe, args.batch, args.output, workers=workers,
-                          profile=args.profile, stage_names=stage_names):
+                          profile=args.profile, stage_names=stage_names, recursive=args.recursive,
+                          retries=args.retries or 0, manifest=args.manifest):
             sys.exit(1)
         return
 
     # ── 单图模式 ──
     if args.image:
-        process_image(pipe, args.image, profile=args.profile, stage_names=stage_names)
+        try:
+            process_image(pipe, args.image, profile=args.profile, stage_names=stage_names)
+        except (OSError, ValueError, cv2.error) as exc:
+            sys.exit(f"! 图片处理失败: {exc}")
         return
 
     # ── Demo 模式（默认） ──
     item = VisionItem(image=demo_image(), meta={"source": "demo"})
-    process_one(pipe, item, args.profile, stage_names)
+    try:
+        process_one(pipe, item, args.profile, stage_names)
+    except (OSError, ValueError, cv2.error) as exc:
+        sys.exit(f"! 演示处理失败: {exc}")
 
 
 if __name__ == "__main__":
