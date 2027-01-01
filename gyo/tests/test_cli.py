@@ -112,3 +112,12 @@ def test_prelabel_warns_if_existing_file_becomes_stale(tmp_path, monkeypatch, ca
         run_cli(monkeypatch, "--config", recipe, "--batch", tmp_path)
     assert "需复核" in capsys.readouterr().out
     assert path.read_text() == "manual"
+
+
+def test_bad_diagram_and_missing_image(tmp_path, monkeypatch):
+    path = tmp_path / "bad.yaml"
+    path.write_text("pipeline: [{}]", encoding="utf-8")
+    with pytest.raises(SystemExit, match="pipeline"):
+        run_cli(monkeypatch, "--config", path, "--diagram")
+    with pytest.raises(SystemExit, match="图片处理失败"):
+        run_cli(monkeypatch, "--config", DEFAULT, "--image", tmp_path / "missing.jpg")

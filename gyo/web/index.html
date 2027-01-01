@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gyo Vision · 检测工作台</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#14253b;--muted:#5e6e81;--blue:#2856db;--line:#dce3eb}
+body{margin:0;background:#f3f6fa;color:var(--ink);font:14px/1.55 system-ui,"Noto Sans CJK SC",sans-serif}
+header{border-bottom:1px solid var(--line);background:white}
+nav,main{width:min(1180px,93%);margin:auto}
+nav,.row,.toolbar,.brand{display:flex;align-items:center;justify-content:space-between;gap:12px}
+nav{height:72px}
+.brand{font-size:21px;letter-spacing:-.6px;font-weight:760}
+#health{font-size:13px;color:#176951;background:#e8f7f0;border-radius:20px;padding:6px 13px}
+main{padding:32px 0}
+h1,h2,p{margin:0}
+h1{font-size:26px;letter-spacing:-.6px}
+h2{font-size:16px}
+p,small,summary{color:var(--muted)}
+p{margin-top:5px}
+button,input{font:inherit;color:inherit}
+button{min-height:39px;border:1px solid #cdd7e4;border-radius:9px;padding:8px 15px;font-weight:550;background:white;cursor:pointer}
+button:hover:enabled{background:#edf3ff;color:var(--blue)}
+button:disabled{opacity:.5;cursor:default}
+#run{background:var(--blue);color:white;border:none;width:100%;min-height:48px;font-size:16px}
+#run:hover:enabled{background:#1740ba;color:white}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 324px;gap:20px;margin:24px 0 14px}
+section,aside{border:1px solid var(--line);border-radius:16px;background:white;overflow:hidden;min-width:0}
+section{display:flex;flex-direction:column}
+.toolbar{padding:16px 20px}
+#filename{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+label{white-space:nowrap;cursor:pointer;font-size:13px}
+input[type=checkbox]{accent-color:var(--blue);vertical-align:middle}
+#stage{background:radial-gradient(#344358 1px,transparent 1px) 0 0/16px 16px,#192638;display:grid;place-items:center;padding:32px;flex:1;min-height:400px}
+#stage.hover{outline:4px dashed #80afff;outline-offset:-9px}
+canvas{display:block;max-width:100%;max-height:62vh;box-shadow:0 5px 24px #08152255}
+footer{padding:15px 20px;font-size:13px;color:var(--muted)}
+#size,code{font:13px ui-monospace,monospace}
+aside{padding:22px;display:flex;flex-direction:column;gap:18px}
+.stats{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid var(--line);padding-bottom:17px}
+.stats div+div{border-left:1px solid var(--line);padding-left:20px}
+strong{font-size:28px;display:block;font-variant-numeric:tabular-nums}
+#list{flex:1;min-height:95px;max-height:245px;overflow:auto;overflow-wrap:anywhere}
+#list div{padding:8px 0;border-bottom:1px solid #ecf0f5}
+#list small{display:block;margin-top:3px;font-family:monospace;font-size:13px}
+#list b{color:var(--blue);margin-right:10px}
+#status{font-size:13px;overflow-wrap:anywhere;margin:0}
+#status.error{color:#ae3026}
+summary{cursor:pointer;font-size:13px}
+#token{width:100%;margin-top:8px;border:1px solid #cad4e0;border-radius:8px;padding:9px}
+.actions{display:flex;gap:9px}
+.actions button{flex:1;padding:8px 4px;font-size:13px}
+.help{font-size:13px;line-height:1.9}
+@media(max-width:840px){
+.grid{grid-template-columns:1fr;gap:14px;margin:16px 0}
+main{padding:20px 0}nav{height:60px}
+.intro{flex-wrap:wrap}h1{font-size:22px}
+#stage{min-height:210px;padding:16px}
+aside{gap:13px;padding:18px}
+#list{min-height:0}
+.toolbar,footer{padding:12px 14px}
+footer{flex-wrap:wrap}
+}
+</style>
+</head>
+<body>
+<header><nav>
+<div class="brand"><svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+<rect width="34" height="34" rx="10" fill="#2856db"/>
+<path d="M8 14V8h6m6 0h6v6m0 6v6h-6m-6 0H8v-6" stroke="white" stroke-width="2" fill="none"/>
+<circle cx="17" cy="17" r="4.3" fill="white"/></svg>gyo Vision</div>
+<span id="health">连接中…</span>
+</nav></header>
+<main>
+<div class="row intro">
+<div><h1>检测工作台</h1><p>选择本地图片，或用示例图试运行当前流水线。</p></div>
+<div class="row">
+<button id="sample">使用示例</button>
+<button id="pick">＋ 选择图片</button>
+<input id="file" type="file" accept=".png,.jpg,.jpeg,.bmp,.webp" hidden>
+</div>
+</div>
+<div class="grid">
+<section>
+<div class="toolbar"><span id="filename">示例图</span>
+<label><input type="checkbox" id="boxes" checked disabled> 显示检测框</label></div>
+<div id="stage"><canvas id="canvas" aria-label="图片与检测框预览"></canvas></div>
+<footer class="row"><span id="size"></span><span>可拖放图片至预览区</span></footer>
+</section>
+<aside>
+<h2>检测结果</h2>
+<div class="stats">
+<div><small>检测框数</small><strong id="count">—</strong></div>
+<div><small>推理耗时 · ms</small><strong id="elapsed">—</strong></div>
+</div>
+<h2>目标明细</h2>
+<div id="list"></div>
+<div class="actions">
+<button id="png" disabled>下载标注图</button>
+<button id="json" disabled>导出 JSON</button>
+</div>
+<details id="auth"><summary>访问令牌（按需填写）</summary>
+<input type="password" autocomplete="off" id="token" aria-label="访问令牌" placeholder="输入 GYO_API_TOKEN">
+</details>
+<p id="status" role="status"></p>
+<button id="run">开始检测 →</button>
+</aside>
+</div>
+<p class="help">支持 JPG、PNG、BMP、WebP 静态图片，单张上限 10 MiB、1600 万像素，最长边 8192 像素。点击检测后图片将发送到当前服务，结果按配置保存。</p>
+<p class="help">接口文档见 README　·　<code>POST /infer</code> 路径推理　·　<code>POST /upload</code> 上传推理　·　<code>GET /health</code> 服务状态</p>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = $("canvas"), ctx = canvas.getContext("2d");
+let image, file, response, busy = false;
+
+function status(message, error = false) {
+  $("status").textContent = message;
+  $("status").classList.toggle("error", error);
+}
+function lock(value) {
+  busy = value;
+  for (const id of ["sample", "pick", "run", "file"]) $(id).disabled = value;
+  $("run").disabled = value || !file;
+}
+function paint(show = $("boxes").checked) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(image, 0, 0);
+  if (!show || !response) return;
+  const unit = Math.max(1, canvas.width / 600);
+  ctx.lineWidth = 2 * unit;
+  ctx.font = "bold " + 13 * unit + "px sans-serif";
+  response.detections.forEach((d, i) => {
+    const [x, y, right, bottom] = d.box;
+    ctx.strokeStyle = ctx.fillStyle = "#1258ec";
+    ctx.strokeRect(x, y, right - x, bottom - y);
+    const label = String(i + 1).padStart(2, "0");
+    const top = Math.max(0, y - 20 * unit);
+    ctx.fillRect(x, top, ctx.measureText(label).width + 12 * unit, 20 * unit);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(label, x + 6 * unit, top + 15 * unit);
+  });
+}
+function results(data) {
+  response = data;
+  $("count").textContent = data?.count ?? "—";
+  $("elapsed").textContent = data?.elapsed_ms ?? "—";
+  $("list").replaceChildren();
+  for (const id of ["png", "json", "boxes"]) $(id).disabled = !data;
+  $("boxes").checked = true;
+  if (!data?.count) {
+    $("list").textContent = data ? "未检测到目标" : "运行后显示类别与原图坐标";
+  } else {
+    data.detections.forEach((d, i) => {
+      const row = document.createElement("div"), index = document.createElement("b");
+      const detail = document.createElement("small");
+      index.textContent = String(i + 1).padStart(2, "0");
+      const score = d.is_proposal ? "轮廓候选" : (100 * d.score).toFixed(1) + "%";
+      detail.textContent = "[" + d.box.join(", ") + "]";
+      row.append(index, d.label + " · " + score, detail);
+      $("list").append(row);
+    });
+  }
+  paint();
+}
+async function select(blob) {
+  if (busy || !blob) return;
+  lock(true);
+  try {
+    if (blob.size > 10 * 1024 * 1024) throw Error("图片超过 10 MiB");
+    const candidate = new Image(), url = URL.createObjectURL(blob);
+    candidate.src = url;
+    try { await candidate.decode(); }
+    catch { throw Error("图片无法打开，请检查文件格式"); }
+    finally { URL.revokeObjectURL(url); }
+    const {naturalWidth:w, naturalHeight:h} = candidate;
+    if (w * h > 16000000 || Math.max(w, h) > 8192) throw Error("图片尺寸超出限制");
+    image = candidate;
+    file = blob;
+    canvas.width = w;
+    canvas.height = h;
+    $("filename").textContent = blob.name || "几何示例.png";
+    $("size").textContent = w + " × " + h + " px";
+    results(null);
+    status("图片已就绪");
+  } catch (e) {
+    status(e.message + (file ? "，已保留上一张图片" : ""), true);
+  } finally { lock(false); }
+}
+function sample() {
+  const c = document.createElement("canvas"), g = c.getContext("2d");
+  c.width = 960; c.height = 600;
+  g.fillStyle = "#f8f5e9"; g.fillRect(0, 0, 960, 600);
+  g.fillStyle = "#173d7d"; g.beginPath(); g.arc(260, 222, 130, 0, Math.PI*2); g.fill();
+  g.fillStyle = "#cb492c"; g.beginPath(); g.moveTo(650, 82);
+  g.lineTo(820, 365); g.lineTo(480, 365); g.fill();
+  g.fillStyle = "#197064"; g.fillRect(165, 425, 630, 85);
+  c.toBlob(select);
+}
+$("run").onclick = async () => {
+  lock(true);
+  results(null);
+  status("正在推理…");
+  try {
+    const headers = {"Content-Type":"application/octet-stream"};
+    if ($("token").value.trim()) headers.Authorization = "Bearer " + $("token").value.trim();
+    const res = await fetch("/upload", {method:"POST", body:file, headers});
+    if (res.status === 401) $("auth").open = true;
+    const data = await res.json();
+    if (!res.ok) throw Error(data.error);
+    if (data.original_size[0] !== canvas.width || data.original_size[1] !== canvas.height)
+      throw Error("图片方向或尺寸不一致，请转换为 PNG 后重试");
+    results(data);
+    status("检测完成");
+  } catch (e) { status(e.message, true); }
+  finally { lock(false); }
+};
+function download(blob, ext) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = "gyo-" + response.request_id.slice(0, 8) + ext;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+$("json").onclick = () => download(new Blob([JSON.stringify(response, null, 2)], {type:"application/json"}), ".json");
+$("png").onclick = () => {
+  paint(true);
+  canvas.toBlob(blob => download(blob, ".png"));
+  paint();
+};
+$("boxes").onchange = () => paint();
+$("sample").onclick = sample;
+$("pick").onclick = () => $("file").click();
+$("file").onchange = e => { select(e.target.files[0]); e.target.value = ""; };
+$("stage").ondragover = e => { e.preventDefault(); $("stage").classList.add("hover"); };
+$("stage").ondragleave = () => $("stage").classList.remove("hover");
+$("stage").ondrop = e => {
+  e.preventDefault();
+  $("stage").classList.remove("hover");
+  select(e.dataTransfer.files[0]);
+};
+fetch("/health").then(res => res.json()).then(data => {
+  $("health").textContent = "● 服务在线 · " + data.stages + " 个节点";
+}).catch(() => { $("health").textContent = "服务未连接"; });
+lock(false);
+sample();
+</script>
+</body>
+</html>

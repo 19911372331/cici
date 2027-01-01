@@ -79,3 +79,66 @@ def test_nonlocal_binding_requires_token(monkeypatch, tmp_path):
     monkeypatch.delenv("GYO_API_TOKEN", raising=False)
     with pytest.raises(ValueError, match="GYO_API_TOKEN"):
         main._create_server({}, "0.0.0.0", 0, str(tmp_path))
+
+
+def upload(server, body, token="test-token", mime="application/octet-stream", length=None):
+    connection = HTTPConnection(*server, timeout=3)
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": mime}
+    if length is not None:
+        headers["Content-Length"] = str(length)
+    try:
+        connection.request("POST", "/upload", body, headers)
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        connection.close()
+
+
+def test_web_index_and_upload(server, tmp_path):
+    conn = HTTPConnection(*server, timeout=3)
+    try:
+        conn.request("GET", "/")
+        page = conn.getresponse()
+        assert page.status == 200
+        html = page.read().decode()
+        assert "检测工作台" in html and "/upload" in html and "test-token" not in html
+    finally:
+        conn.close()
+    source = tmp_path / "images/样本.png"
+    status, result = upload(server, source.read_bytes())
+    assert status == 200
+    assert result["original_size"] == [200, 101]
+    assert result["detections"] == post(server, {"image": "样本.png"})[1]["detections"]
+    assert Path(result["artifacts"]["labels"]).name == "upload.txt"
+    assert result["request_id"] in result["artifacts"]["visualization"]
+    assert list(source.parent.iterdir()) == [source]
+
+
+def test_upload_rejections(server, monkeypatch, tmp_path):
+    from vision_core import upload as decoder
+
+    data = (tmp_path / "images/样本.png").read_bytes()
+    assert upload(server, data, token="bad")[0] == 401
+    assert upload(server, data, mime="application/json")[0] == 415
+    assert upload(server, b"", length=decoder.MAX_BYTES + 1)[0] == 413
+    assert upload(server, b"bad")[0] == 400
+    assert upload(server, b"")[0] == 400
+    monkeypatch.setattr(decoder, "MAX_PIXELS", 100)
+    assert upload(server, data)[0] == 400
+    assert not (tmp_path / "requests").exists()
+
+
+def test_upload_orientation_and_channels():
+    from io import BytesIO
+    from PIL import Image
+    from vision_core.upload import decode_upload
+
+    stream = BytesIO()
+    image = Image.new("RGB", (40, 20), "red")
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(stream, format="JPEG", exif=exif)
+    result = decode_upload(stream.getvalue())
+    assert result.image.shape == (40, 20, 3)
+    assert result.image[0, 0, 2] > 240
+    assert (result.meta["width"], result.meta["height"]) == (20, 40)

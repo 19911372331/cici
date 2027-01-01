@@ -1,4 +1,4 @@
-# gyo Vision Pipeline
+# gyo Vision Pipeline 2.1.0
 
 一套**配置驱动的 AI 图片视觉算法流水线框架**。用 YAML 定义处理流程，内置传统 CV 与深度学习检测节点，支持批量处理、性能分析、HTTP 推理服务。
 
@@ -8,8 +8,9 @@
 - **10 个内置算法节点**：加载、缩放、灰度、轮廓检测、YOLO 检测、可视化、诊断报告、目标裁切、掩码生成、YOLO 预标注
 - **可扩展**：写一个函数 + `@register("名字")` 即可注册新节点
 - **性能分析**：纳秒级逐阶段计时，生成 HTML 可视化报告
-- **HTTP 推理 API**：零额外依赖，开箱即用
-- **批量处理**：目录级批量推理 + 进度输出
+- **本地检测工作台**：拖放图片、查看原图检测框、下载标注图和 JSON，无需安装前端依赖
+- **HTTP 推理 API**：支持服务端相对路径与二进制图片上传
+- **批量处理**：并行推理、递归目录、失败重试与 JSONL 结果清单
 - 自动化测试覆盖流水线、命令行和 HTTP 接口
 
 ## 📦 安装
@@ -38,8 +39,11 @@ python main.py --image path/to/photo.jpg
 # 批量处理目录
 python main.py --batch path/to/images/ --output results
 
-# 使用预置配方
-python main.py --config configs/recipes/full_analysis.yaml --demo
+# 在浏览器打开 http://127.0.0.1:8080/，按 Ctrl+C 停止服务
+python main.py --serve
+
+# 光照不均的浅底暗物，使用局部阈值配方，无需模型
+python main.py --config configs/recipes/uneven_light.yaml --image path/to/photo.jpg
 ```
 
 ## 🛠 CLI 用法
@@ -54,9 +58,12 @@ python main.py --config configs/recipes/full_analysis.yaml --demo
 | `--demo` | 合成图冒烟验证（默认模式） |
 | `--image <path>` | 单图推理 |
 | `--batch <dir>` | 批量处理目录 |
+| `--recursive` | 递归扫描批处理子目录，保留相对路径 |
+| `--retries <n>` | 每张失败图片额外重试 0 到 5 次，默认为 0 |
+| `--manifest` | 按输入顺序将每张图片的结果写入输出目录的 manifest.jsonl |
 | `--workers <n>` | 批处理线程数，设为 1 时串行处理 |
 | `--profile` | 逐阶段性能分析（生成 HTML 报告） |
-| `--serve` | 启动 HTTP 推理服务 |
+| `--serve` | 启动网页工作台和 HTTP 推理服务 |
 | `--output <path>` | 单图模式指定可视化文件，批处理模式指定输出目录 |
 | `--image-root <dir>` | HTTP 服务允许读取图片的根目录，默认为启动时的工作目录 |
 | `--config <file>` | 指定配置文件（默认 `configs/default.yaml`） |
@@ -64,10 +71,10 @@ python main.py --config configs/recipes/full_analysis.yaml --demo
 ### 批处理与标注
 
 ```bash
-python main.py --batch path/to/images --output results --workers 4 --profile
+python main.py --batch path/to/images --output results --workers 4 --recursive --retries 1 --manifest --profile
 ```
 
-内置传统视觉流水线默认使用最多 4 个线程处理不同图片。线程数还受 CPU 数量和输入图片数量限制。
+内置传统视觉流水线默认使用最多 4 个线程处理不同图片。默认线程数还受 CPU 数量和输入图片数量限制。显式设定的线程数最多等于图片数。
 大图占用内存较多时可以指定 `--workers 1` 或 `--workers 2`。含 YOLO 或自定义节点的流水线使用单线程，避免并发调用同一模型或共享状态。
 进度按文件名排序，最后显示成功图片的平均处理时间、整批用时和每秒成功处理的图片数。
 
@@ -78,6 +85,12 @@ python main.py --batch path/to/images --output results --workers 4 --profile
 内置输出节点保留原文件名及扩展名。例如 `a.jpg` 和 `a.png` 分别生成 `a.jpg_vis.jpg` 和 `a.png_vis.jpg`。
 启用报告、掩码和裁切后，默认格式下还会生成 `a.jpg_report.jpg`、`a.jpg_mask.png` 和 `a.jpg_crops/`。
 单张失败后继续处理其余图片。没有可处理图片或任一图片失败时，退出码为 1。
+
+`--recursive`、`--retries` 和 `--manifest` 可分别配合 `--batch` 使用，默认均关闭。
+
+- 递归扫描会跳过本次输出目录和符号链接。输入 `A/1.png` 和 `B/1.png` 的可视化结果分别保存在 `results/A/1.png_vis.jpg` 和 `results/B/1.png_vis.jpg`。递归模式不允许输出目录包含输入目录。
+- 每次重试都从第一个节点重新运行，已落盘的结果不会回滚。若自定义节点有外部副作用，请先确认能否重复执行。性能报告统计全部尝试的节点调用，每张图片仅按最终状态计一次。
+- `manifest.jsonl` 使用 UTF-8，每行一条 JSON 记录。整批处理结束后替换上次清单，包括最终失败的图片。字段为相对路径 `source`、成功标志 `ok`、尝试次数 `attempts`、累计耗时 `elapsed_ms`、框数 `count`、错误信息 `error` 和成功时的输出文件 `artifacts`。相对输出路径以命令启动目录为基准。
 
 ### 批量生成 YOLO 预标注
 
@@ -114,11 +127,34 @@ python main.py --demo
 可视化、裁切和掩码会先截取与图片相交的部分，再将起点向下、终点向上取整。
 YOLO 标注使用裁剪后的浮点坐标归一化，跳过无效框。若无有效框，导出函数返回 `None` 并保留原文件。
 
-### HTTP 推理服务
+### 光照不均时的轮廓检测
+
+默认 `method: otsu` 沿用全局阈值。遇到背景亮度渐变时，可在 `configs/recipes/uneven_light.yaml` 基础上调整以下参数。该配方适合浅底暗物，若是暗底亮物，将 `polarity` 改为 `light`。
+
+| 参数 | 配方取值 | 作用 |
+|------|------|------|
+| `method` | `adaptive` | 用局部高斯加权均值作阈值基准 |
+| `window` | 51 | 局部窗口边长，3 到 255 的奇数，单位为处理后的像素 |
+| `contrast` | 7 | 与局部均值的灰度差阈值，1 到 255 的整数，调高会减少弱对比度响应 |
+| `morphology` | 3 | 先开运算去小噪点，再闭运算连接窄缝，0 关闭或使用 3 到 31 的奇数 |
+| `max_area_ratio` | 0.8 | 外轮廓面积占整幅图的比例上限 |
+| `min_fill` | 0.25 | 外轮廓面积与外接矩形面积之比的下限，过大会过滤细长或凹形目标 |
+
+轮廓节点只输出候选区域。该配方在带噪点和亮度渐变的合成图上做过回归测试，应用到实际图片时请检查漏检和误检。
+
+### 网页工作台与 HTTP 推理服务
+
+运行 `python main.py --serve` 后打开 [本地工作台](http://127.0.0.1:8080/)。点击“开始检测”即可试用内置示例，也可以拖入图片。序号与右侧明细逐一对应。取消“显示检测框”可以查看原图，下载的 PNG 仍包含框。导出 JSON 可取得原图坐标和服务端输出路径。若设置了令牌，在“访问令牌”中填写令牌值即可。
+
+工作台通过 `POST /upload` 发送原始文件字节。接口只接受静态 JPG、PNG、BMP、WebP，限制为 10 MiB、1600 万像素以及单边 8192 像素。服务在内存中解码并按 EXIF 方向校正，不另存上传原件。配置中的报告、裁切等产物仍会写入磁盘。服务端计时从上传图解码后开始。
+
+```bash
+curl http://127.0.0.1:8080/upload -H "Content-Type: application/octet-stream" --data-binary "@photo.jpg"
+```
 
 默认监听 `127.0.0.1`。请选择存放输入图片的目录，使用相对于该目录的路径请求推理。
-请求体使用 JSON，最大 64 KiB。支持 JPG、JPEG、PNG、BMP 和 WebP。
-若设置环境变量 `GYO_API_TOKEN`，请求 `/infer` 时须添加 `Authorization: Bearer <令牌>`。
+`POST /infer` 请求体使用 JSON，最大 64 KiB。支持 JPG、JPEG、PNG、BMP 和 WebP。
+若设置环境变量 `GYO_API_TOKEN`，请求 `/infer` 或 `/upload` 时须添加 `Authorization: Bearer <令牌>`。
 监听非本机地址时必须设置该变量。服务使用明文 HTTP，跨网络使用时请通过 HTTPS 反向代理访问。
 
 ```bash
@@ -172,9 +208,10 @@ pipeline:
 
 | 文件 | 用途 |
 |------|------|
-| `object_detection.yaml` | 标准目标检测 |
+| `uneven_light.yaml` | 光照不均的浅底暗物，局部阈值和形态学去噪 |
+| `object_detection.yaml` | 传统轮廓与 YOLO 联合检测，需 ultralytics |
 | `crop_pipeline.yaml` | YOLO 检测 + 自动裁切 |
-| `full_analysis.yaml` | 检测 + 报告 + 掩码 + 裁切 |
+| `full_analysis.yaml` | 检测 + 报告 + 掩码 + 裁切，需 ultralytics |
 | `debug_profile.yaml` | 调试分析（适合 `--profile`） |
 | `prelabel.yaml` | 无需模型的预标注与可视化 |
 
@@ -196,9 +233,12 @@ pipeline:
 ## 🏗 架构
 
 ```
-main.py                      CLI 入口（12 个模式）
+main.py                      CLI 与 HTTP 入口
 │
+├── web/index.html           本地检测工作台
 ├── vision_core/             核心框架
+│   ├── batch.py             批处理与结果清单
+│   ├── upload.py            上传图片解码
 │   ├── types.py             VisionItem 不可变数据协议
 │   ├── stage.py             Stage 注册表（线程安全）
 │   ├── pipeline.py          线性编排 + 配置校验
@@ -268,6 +308,7 @@ python -m pytest tests/ --cov=vision_core --cov=vision_stages --cov-report=term
 gyo/
 ├── main.py
 ├── requirements.txt
+├── web/                    # 本地检测工作台
 ├── configs/
 │   ├── default.yaml
 │   └── recipes/            # 预置配方
